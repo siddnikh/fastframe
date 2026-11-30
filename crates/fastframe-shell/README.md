@@ -43,7 +43,7 @@ let waker = fastframe_shell::Waker::default();
 let app = App::new(&waker, ...);   // threads and the tray hold `waker`
 fastframe_shell::Shell::new(app, &waker)
     .start_hidden(cli.start_hidden)
-    .idle(fastframe_tray::idle)
+    .interruptible_idle(fastframe_tray::idle, fastframe_tray::interrupt_idle)
     .run(|lease| {
         eframe::run_native("ZapFast", native_options(), Box::new(move |cc| {
             let mut app = lease.take(&cc.egui_ctx); // attaches the waker
@@ -73,9 +73,15 @@ window's options, such as which kind of window it is.
   main thread's window messages: winit keeps a visible event-target window
   there between windows, and Windows calls a thread that leaves it
   unanswered for five seconds hung ("not responding", `Process.Responding`
-  false) for as long as the app sits in the tray. On macOS pass `fastframe_tray::idle`,
-  which runs AppKit's loop so the menu-bar item keeps answering; it runs in
-  ticks, so there a wake is seen at the next one.
+  false) for as long as the app sits in the tray. On macOS pass
+  `fastframe_tray::idle`, which runs AppKit's loop so the menu-bar item keeps
+  answering, through `.interruptible_idle` with `fastframe_tray::interrupt_idle`:
+  each wake then interrupts the idle from the waking thread, so an app that
+  returns `Headless::WaitFor(Duration::MAX)` with nothing due sleeps until a
+  tray click, a menu, or a backend event, and answers it at once. Every
+  return from the idle is a tick. The older `.idle(fastframe_tray::idle)`
+  still works, but runs the idle in slices of `HEADLESS_TICK`, so the app
+  wakes every 150 ms whatever it asks for.
 - Each headless tick is one egui pass on the headless context, so what a
   tick asks of it (repaints, viewport commands, textures) is let go when the
   tick ends. Without passes, egui kept every repaint request for as long as

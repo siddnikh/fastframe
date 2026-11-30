@@ -48,7 +48,8 @@
 //!
 //! - [`Shell`] runs the loop around the app's own `run_native` call, starts
 //!   hidden when asked, and idles between headless ticks through a function
-//!   the app supplies (the tray crate's `idle`, which serves AppKit on macOS).
+//!   the app supplies (the tray crate's `idle`, which serves AppKit on macOS,
+//!   and its `interrupt_idle`, which a wake calls to end it).
 //! - [`Waker`] lets threads repaint whichever window exists, and does nothing
 //!   while none does.
 //! - [`window::Geometry`] remembers the window's size, position and
@@ -170,7 +171,12 @@ pub enum Headless {
     /// Keep running in the background with nothing due for this long: the
     /// next tick comes after it, or sooner when the [`Waker`] wakes. An app
     /// with nothing playing or pending asks for a long wait so the process
-    /// stays asleep instead of ticking every [`HEADLESS_TICK`].
+    /// stays asleep instead of ticking every [`HEADLESS_TICK`];
+    /// `WaitFor(Duration::MAX)` waits until woken.
+    ///
+    /// With [`Shell::idle`] a wake is seen only between slices of
+    /// [`HEADLESS_TICK`], so the app still ticks that often; with
+    /// [`Shell::interruptible_idle`], or with neither, it does not.
     WaitFor(Duration),
     /// Open a window.
     Show,
@@ -184,7 +190,16 @@ pub struct Shell<A> {
     app: A,
     waker: Waker,
     start_hidden: bool,
-    idle: Option<fn(Duration)>,
+    idle: Option<Idle>,
+}
+
+/// How the shell waits between headless ticks when the app supplies the wait.
+#[derive(Clone, Copy)]
+enum Idle {
+    /// Cannot be cut short: run in slices of [`HEADLESS_TICK`].
+    Sliced(fn(Duration)),
+    /// Returns early once `interrupt`, which each wake calls, has run.
+    Interruptible { idle: fn(Duration), interrupt: fn() },
 }
 
 impl<A: Resident> Shell<A> {
@@ -209,13 +224,37 @@ impl<A: Resident> Shell<A> {
     /// Waits between headless ticks with `idle` instead of sleeping.
     ///
     /// On macOS a status item only answers while AppKit's event loop runs, so
-    /// an app with a tray passes `fastframe_tray::idle` here. `idle` cannot be
-    /// cut short, so a wake is seen at the next [`HEADLESS_TICK`]. Elsewhere
-    /// nothing needs the main thread while it waits: leave this unset and the
-    /// shell sleeps until the [`Waker`] wakes it, answering the thread's
-    /// window messages meanwhile on Windows, so the app never looks hung.
+    /// an app with a tray passes `fastframe_tray::idle` here. Here `idle` is
+    /// taken to be one that cannot be cut short, so the shell runs it in
+    /// slices of [`HEADLESS_TICK`] and a wake is seen at the next one, even
+    /// during a [`Headless::WaitFor`]. Prefer
+    /// [`interruptible_idle`](Self::interruptible_idle), which lets the app
+    /// sleep for as long as it asks. Elsewhere nothing needs the main thread
+    /// while it waits: leave this unset and the shell sleeps until the
+    /// [`Waker`] wakes it, answering the thread's window messages meanwhile
+    /// on Windows, so the app never looks hung.
     pub fn idle(mut self, idle: fn(Duration)) -> Self {
-        self.idle = Some(idle);
+        self.idle = Some(Idle::Sliced(idle));
+        self
+    }
+
+    /// Waits between headless ticks with `idle`, which `interrupt` ends
+    /// early: the tray crate's pair.
+    ///
+    /// ```ignore
+    /// shell.interruptible_idle(fastframe_tray::idle, fastframe_tray::interrupt_idle)
+    /// ```
+    ///
+    /// The shell hands `idle` the whole wait the app asked for, and each
+    /// [`Waker::wake`] while no window exists calls `interrupt` from the
+    /// waking thread, so a tray click or a backend event is handled at once
+    /// and an app with nothing due sleeps until one comes. `interrupt` must
+    /// be callable from any thread, and when it runs before `idle` starts it
+    /// must end that `idle` at once. Whenever `idle` returns the app gets a
+    /// tick: an `idle` that ends on something of its own (an AppKit menu
+    /// chosen, say) is answered without a wake.
+    pub fn interruptible_idle(mut self, idle: fn(Duration), interrupt: fn()) -> Self {
+        self.idle = Some(Idle::Interruptible { idle, interrupt });
         self
     }
 
@@ -243,6 +282,9 @@ impl<A: Resident> Shell<A> {
             idle,
         } = self;
         fastframe_file::mark_ui_thread();
+        if let Some(Idle::Interruptible { interrupt, .. }) = idle {
+            waker.interrupt_with(interrupt);
+        }
         let slot = Rc::new(RefCell::new(Some(app)));
         let mut hidden_start = start_hidden;
         'windows: loop {
@@ -307,13 +349,26 @@ fn headless_pass<T>(ctx: &egui::Context, tick: impl FnOnce(&egui::Context) -> T)
     answer
 }
 
-/// Waits up to `wait` between headless ticks. With an app's `idle`, waits in
-/// slices of at most [`HEADLESS_TICK`] and looks at the waker between them;
-/// without one, sleeps until the waker wakes or `wait` runs out.
-fn pause(idle: Option<fn(Duration)>, waker: &Waker, wait: Duration) {
-    let Some(idle) = idle else {
-        waker.sleep(wait);
-        return;
+/// Waits up to `wait` between headless ticks. With an app's interruptible
+/// `idle`, runs it once for the whole wait unless a wake is already in; with
+/// one that cannot be cut short, waits in slices of at most
+/// [`HEADLESS_TICK`] and looks at the waker between them; without one,
+/// sleeps until the waker wakes or `wait` runs out.
+fn pause(idle: Option<Idle>, waker: &Waker, wait: Duration) {
+    let idle = match idle {
+        None => {
+            waker.sleep(wait);
+            return;
+        }
+        Some(Idle::Interruptible { idle, .. }) => {
+            if !waker.take_woken() {
+                idle(wait);
+                // The tick that follows answers whatever woke it.
+                waker.take_woken();
+            }
+            return;
+        }
+        Some(Idle::Sliced(idle)) => idle,
     };
     if wait <= HEADLESS_TICK {
         idle(wait);
@@ -446,6 +501,8 @@ pub struct Waker {
 struct Alarm {
     woken: Mutex<bool>,
     ring: Condvar,
+    /// Ends the app's interruptible idle; see [`Shell::interruptible_idle`].
+    interrupt: Mutex<Option<fn()>>,
     /// What the Windows sleep waits on alongside the thread's messages.
     #[cfg(windows)]
     event: windows::Event,
@@ -474,13 +531,26 @@ impl Waker {
     /// Asks the window, if there is one, for a new frame, and ends the
     /// shell's sleep when there is none.
     pub fn wake(&self) {
-        if let Some(ctx) = self.context() {
+        let window = self.context();
+        if let Some(ctx) = &window {
             ctx.request_repaint();
         }
         *lock(&self.headless.woken) = true;
         self.headless.ring.notify_all();
         #[cfg(windows)]
         self.headless.event.set();
+        // After `woken`, which the shell reads once the idle has returned.
+        let interrupt = *lock(&self.headless.interrupt);
+        if window.is_none()
+            && let Some(interrupt) = interrupt
+        {
+            interrupt();
+        }
+    }
+
+    /// Calls `interrupt` on each wake while no window exists.
+    fn interrupt_with(&self, interrupt: fn()) {
+        *lock(&self.headless.interrupt) = Some(interrupt);
     }
 
     /// Sleeps until [`wake`](Self::wake) is called or `timeout` passes, and
@@ -951,7 +1021,149 @@ mod tests {
         let waker = Waker::default();
         WAKER.with(|slot| *slot.borrow_mut() = Some(waker.clone()));
         IDLED.with(|idled| idled.set(0));
-        pause(Some(ring_on_second), &waker, Duration::MAX);
+        pause(Some(Idle::Sliced(ring_on_second)), &waker, Duration::MAX);
         assert_eq!(IDLED.with(Cell::get), 2);
+    }
+
+    /// An interruptible idle's state, as the tray's: a ring from any thread
+    /// ends the wait in progress or the next one. Each test has its own.
+    struct Bell {
+        rung: Mutex<bool>,
+        ring: Condvar,
+        waits: Mutex<Vec<Duration>>,
+    }
+
+    impl Bell {
+        const fn new() -> Self {
+            Self {
+                rung: Mutex::new(false),
+                ring: Condvar::new(),
+                waits: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn ring(&self) {
+            *self.rung.lock().unwrap() = true;
+            self.ring.notify_all();
+        }
+
+        fn wait(&self, timeout: Duration) {
+            self.waits.lock().unwrap().push(timeout);
+            let rung = self.rung.lock().unwrap();
+            let (mut rung, _) = self
+                .ring
+                .wait_timeout_while(rung, timeout, |rung| !*rung)
+                .unwrap();
+            *rung = false;
+        }
+
+        fn waits(&self) -> Vec<Duration> {
+            self.waits.lock().unwrap().clone()
+        }
+
+        /// Returns once an idle has begun, so a wake lands inside it.
+        fn wait_for_a_wait(&self) {
+            while self.waits.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// The whole wait goes to the idle in one call, and a wake from another
+    /// thread ends it at once.
+    #[test]
+    fn a_wake_ends_an_interruptible_idle() {
+        static BELL: Bell = Bell::new();
+        let idle = Idle::Interruptible {
+            idle: |wait| BELL.wait(wait),
+            interrupt: || BELL.ring(),
+        };
+        let waker = Waker::default();
+        waker.interrupt_with(|| BELL.ring());
+        let other = waker.clone();
+        let ringer = std::thread::spawn(move || {
+            BELL.wait_for_a_wait();
+            other.wake();
+        });
+        let started = Instant::now();
+        pause(Some(idle), &waker, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(BELL.waits(), [Duration::from_secs(30)]);
+        assert!(!waker.take_woken(), "the wake is spent on this pause");
+        ringer.join().unwrap();
+    }
+
+    /// A wake that came during a tick skips the idle, and one that comes
+    /// before an idle starts ends it at once.
+    #[test]
+    fn a_wake_before_the_idle_is_not_lost() {
+        static BELL: Bell = Bell::new();
+        let idle = Idle::Interruptible {
+            idle: |wait| BELL.wait(wait),
+            interrupt: || BELL.ring(),
+        };
+        let waker = Waker::default();
+        waker.interrupt_with(|| BELL.ring());
+        waker.wake();
+        let started = Instant::now();
+        pause(Some(idle), &waker, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(BELL.waits().is_empty(), "no idle while a wake is in");
+
+        // The interrupt alone, with no wake to read, still ends the idle.
+        BELL.ring();
+        let started = Instant::now();
+        pause(Some(idle), &waker, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(BELL.waits(), [Duration::from_secs(30)]);
+
+        let started = Instant::now();
+        pause(Some(idle), &waker, Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(40), "spent");
+    }
+
+    /// A wake while a window is up repaints it and leaves the idle alone.
+    #[test]
+    fn a_wake_with_a_window_does_not_interrupt() {
+        static BELL: Bell = Bell::new();
+        let waker = Waker::default();
+        waker.interrupt_with(|| BELL.ring());
+        waker.attach(&egui::Context::default());
+        waker.wake();
+        assert!(!*BELL.rung.lock().unwrap());
+        waker.detach();
+        waker.wake();
+        assert!(*BELL.rung.lock().unwrap());
+    }
+
+    /// Through `Shell::run`: an app with nothing due asks to wait until
+    /// woken, and a wake from its backend ends that wait.
+    #[test]
+    fn an_app_waits_until_woken_with_an_interruptible_idle() {
+        static BELL: Bell = Bell::new();
+        let waker = Waker::default();
+        let script = script(
+            &[Closed::Hide],
+            &[Headless::WaitFor(Duration::MAX), Headless::Quit],
+            false,
+        );
+        let backend = waker.clone();
+        let ringer = std::thread::spawn(move || {
+            BELL.wait_for_a_wait();
+            backend.wake();
+        });
+        let started = Instant::now();
+        Shell::new(script, &waker)
+            .interruptible_idle(|wait| BELL.wait(wait), || BELL.ring())
+            .run(|lease| {
+                let mut held = lease.take(&egui::Context::default());
+                held.now = held.closes.remove(0);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(BELL.waits(), [Duration::MAX]);
+        assert_eq!(calls(), ["window_gone", "tick", "tick", "shutdown"]);
+        ringer.join().unwrap();
     }
 }
