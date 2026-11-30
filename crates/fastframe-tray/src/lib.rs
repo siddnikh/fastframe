@@ -57,8 +57,9 @@
 //!     tray.attach();
 //! }
 //! // While no window exists, wait with `fastframe_tray::idle` so macOS keeps
-//! // serving the item.
-//! fastframe_tray::idle(std::time::Duration::from_millis(150));
+//! // serving the item, until something is due or `interrupt_idle` (callable
+//! // from any thread) ends it.
+//! fastframe_tray::idle(std::time::Duration::MAX);
 //! ```
 //!
 //! Per platform:
@@ -75,7 +76,8 @@
 //! - **macOS**: status items live on the main thread and only while AppKit's
 //!   event loop runs, so the item is made by the first [`Tray::attach`] (or,
 //!   for an app with no window yet, [`Tray::create_item`]), and
-//!   [`idle`] runs AppKit's loop while no window exists. A Dock click asks to
+//!   [`idle`] runs AppKit's loop while no window exists, until
+//!   [`interrupt_idle`] or its time ends it. A Dock click asks to
 //!   [`Event::Show`]. Either click on the menu-bar item opens its menu.
 //!
 //! The menu handler of tray-icon (muda) is process-wide, and muda keeps the
@@ -553,7 +555,7 @@ impl Tray {
 /// }
 /// // While no window exists, wait with `fastframe_tray::idle`, so AppKit
 /// // keeps answering the Dock.
-/// fastframe_tray::idle(std::time::Duration::from_millis(150));
+/// fastframe_tray::idle(std::time::Duration::MAX);
 /// ```
 pub struct Dock {
     events: Receiver<Event>,
@@ -604,20 +606,86 @@ impl Dock {
     }
 }
 
-/// Waits `duration` while no window exists.
+/// Waits `duration` while no window exists, or less once [`interrupt_idle`]
+/// is called.
 ///
 /// On macOS this runs AppKit's event loop, so the menu-bar item, the Dock
 /// and the app menus keep answering. On Windows it answers the thread's
 /// window messages, so Windows never calls the app hung while it sits in
 /// the tray (winit keeps a window on this thread between windows). On Linux
 /// the tray has its own thread and this sleeps.
+///
+/// Any `duration` is fine, `Duration::MAX` included: an app with nothing due
+/// waits until it is interrupted. A very long wait may still return early
+/// (on macOS after a day), so wait again if nothing happened.
 pub fn idle(duration: Duration) {
     #[cfg(target_os = "macos")]
     macos::pump(duration);
     #[cfg(windows)]
     windows::idle(duration);
     #[cfg(not(any(target_os = "macos", windows)))]
-    std::thread::sleep(duration);
+    BELL.wait(duration);
+}
+
+/// Ends the [`idle`] running now, or the next one if none is, from any
+/// thread.
+///
+/// Call it whenever something arrives for the app while no window exists,
+/// after queuing it: `fastframe_shell::Shell::interruptible_idle` takes it
+/// with [`idle`] and calls it on every `Waker::wake`, so an app can wait
+/// with nothing due for as long as it likes and still answer at once.
+/// Several calls before an `idle` end only that one.
+pub fn interrupt_idle() {
+    #[cfg(target_os = "macos")]
+    macos::interrupt();
+    #[cfg(windows)]
+    windows::interrupt();
+    #[cfg(not(windows))]
+    BELL.ring();
+}
+
+/// What [`idle`] waits on where it only sleeps, and what [`interrupt_idle`]
+/// rings.
+#[cfg(not(windows))]
+static BELL: Bell = Bell::new();
+
+/// A sleep that a ring from another thread ends. A ring with nobody waiting
+/// ends the next wait at once.
+#[cfg(not(windows))]
+struct Bell {
+    rung: Mutex<bool>,
+    ring: std::sync::Condvar,
+}
+
+#[cfg(not(windows))]
+impl Bell {
+    const fn new() -> Self {
+        Self {
+            rung: Mutex::new(false),
+            ring: std::sync::Condvar::new(),
+        }
+    }
+
+    fn ring(&self) {
+        *self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.ring.notify_all();
+    }
+
+    /// Waits until rung or `timeout` passes, and clears the ring.
+    fn wait(&self, timeout: Duration) {
+        let rung = self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut rung, _) = self
+            .ring
+            .wait_timeout_while(rung, timeout, |rung| !*rung)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *rung = false;
+    }
 }
 
 /// Routes a muda menu event to the tray when its id is one of the tray's,
@@ -641,7 +709,12 @@ pub fn idle(duration: Duration) {
 /// ```
 ///
 /// Always `false` on Linux, where the tray does not use muda.
+///
+/// Every call also ends a running [`idle`], whoever's the event is: an app
+/// menu chosen while no window exists (from the macOS menu bar, say) is then
+/// handled at once, even by an app whose handler cannot reach its waker.
 pub fn claim_menu_event(id: &str) -> bool {
+    interrupt_idle();
     ROUTER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -811,6 +884,59 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         (Router::new(sender, wake, &menu), events, woken)
+    }
+
+    /// An interrupt from another thread ends a long idle. On macOS a test
+    /// thread is not the main thread, so this runs the pump's fallback and
+    /// not AppKit's loop.
+    #[test]
+    fn an_interrupt_ends_the_idle() {
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&returned);
+        // Interrupts until the idle returns: another test idling at the same
+        // time can take an interrupt meant for this one.
+        let interrupter = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+                interrupt_idle();
+            }
+        });
+        let started = std::time::Instant::now();
+        idle(Duration::from_secs(60));
+        returned.store(true, Ordering::SeqCst);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        interrupter.join().unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_ring_ends_the_wait_in_progress() {
+        let bell = Arc::new(Bell::new());
+        let ringing = Arc::clone(&bell);
+        let ringer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            ringing.ring();
+        });
+        let started = std::time::Instant::now();
+        bell.wait(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        ringer.join().unwrap();
+    }
+
+    /// A ring with nobody waiting ends the next wait at once, and only that
+    /// one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_ring_before_the_wait_counts_once() {
+        let bell = Bell::new();
+        bell.ring();
+        bell.ring();
+        let started = std::time::Instant::now();
+        bell.wait(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        bell.wait(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(40));
     }
 
     /// Elsewhere than macOS a `Dock` hears nothing and its calls do

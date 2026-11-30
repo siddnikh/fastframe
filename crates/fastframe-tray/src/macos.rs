@@ -8,15 +8,20 @@
 // The Objective-C runtime is FFI, and `define_class!` expands to unsafe code.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, MethodImplementation, NSObject, Sel};
-use objc2::{Encode, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, Encode, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
-use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint};
+use objc2_foundation::{
+    NSArray, NSDefaultRunLoopMode, NSObjectNSDelayedPerforming, NSObjectNSThreadPerformAdditions,
+    NSPoint,
+};
 
 use crate::native::Item;
 use crate::{Config, Event, Look, Router};
@@ -26,7 +31,23 @@ thread_local! {
     static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
     /// Where a Dock click asks for the window.
     static REOPEN: RefCell<Option<Router>> = const { RefCell::new(None) };
+    /// Whether the running pump has been asked to stop already: each stop
+    /// posts an event, and a second one would be left for the next loop.
+    static STOPPED: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Whether the main thread is inside [`pump`]'s `run`. A stop that reached
+/// winit's own `run` would end the window's event loop, so stop requests do
+/// nothing unless this is set.
+static PUMPING: AtomicBool = AtomicBool::new(false);
+/// [`interrupt`] was called during the running pump, or since the last one
+/// ended (which ends the next one at once).
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// A stop request is on its way to the main thread, so a burst of
+/// interrupts queues one.
+static STOP_SENT: AtomicBool = AtomicBool::new(false);
+/// The longest one pump runs AppKit before returning.
+const LONGEST_PUMP: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) struct Host {
     /// What the item needs, until the first window lets it be made.
@@ -242,25 +263,7 @@ define_class!(
     impl HeadlessStop {
         #[unsafe(method(stopRun:))]
         fn stop_run(&self, _sender: Option<&AnyObject>) {
-            let app = NSApplication::sharedApplication(self.mtm());
-            app.stop(None);
-            // `stop:` takes effect after the next event, and a timer is not
-            // one, so post a no-op event for `run` to return on.
-            if let Some(event) =
-                NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-                    NSEventType::ApplicationDefined,
-                    NSPoint::new(0.0, 0.0),
-                    NSEventModifierFlags::empty(),
-                    0.0,
-                    0,
-                    None,
-                    0,
-                    0,
-                    0,
-                )
-            {
-                app.postEvent_atStart(&event, true);
-            }
+            stop_pump(self.mtm());
         }
     }
 );
@@ -273,7 +276,89 @@ impl HeadlessStop {
     }
 }
 
-/// Runs AppKit's event loop for `duration` while no window exists.
+define_class!(
+    /// Carries an [`interrupt`] from any thread to the main thread.
+    #[unsafe(super(NSObject))]
+    #[name = "FastframeTrayIdleInterrupt"]
+    struct IdleInterrupt;
+
+    impl IdleInterrupt {
+        #[unsafe(method(interruptRun:))]
+        fn interrupt_run(&self, _sender: Option<&AnyObject>) {
+            STOP_SENT.store(false, Ordering::SeqCst);
+            // A request sent while an earlier pump was ending arrives in a
+            // later one, which no interrupt has reached since it began.
+            if !INTERRUPTED.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                stop_pump(mtm);
+            }
+        }
+    }
+);
+
+impl IdleInterrupt {
+    fn shared() -> &'static Self {
+        static SHARED: OnceLock<Retained<IdleInterrupt>> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            let this = Self::alloc().set_ivars(());
+            // SAFETY: `NSObject`'s designated initializer, called once.
+            unsafe { msg_send![super(this), init] }
+        })
+    }
+}
+
+/// Ends the running pump, once, and only a pump: see [`PUMPING`].
+fn stop_pump(mtm: MainThreadMarker) {
+    if !PUMPING.load(Ordering::SeqCst) || STOPPED.replace(true) {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    app.stop(None);
+    // `stop:` takes effect after the next event, and a timer is not one, so
+    // post a no-op event for `run` to return on.
+    if let Some(event) =
+        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+    {
+        app.postEvent_atStart(&event, true);
+    }
+}
+
+/// Ends the running [`pump`] early, or the next one if none is running,
+/// from any thread.
+pub(crate) fn interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    if PUMPING.load(Ordering::SeqCst) && !STOP_SENT.swap(true, Ordering::SeqCst) {
+        // SAFETY: an extern static AppKit defines before any code runs.
+        let modes = NSArray::from_slice(&[unsafe { NSDefaultRunLoopMode }]);
+        // The default mode only, as the time slice's timer: during menu
+        // tracking the stop waits for the menu to close.
+        // SAFETY: `interruptRun:` is defined above and accepts a nil sender;
+        // this method may be called from any thread.
+        unsafe {
+            IdleInterrupt::shared().performSelectorOnMainThread_withObject_waitUntilDone_modes(
+                sel!(interruptRun:),
+                None,
+                false,
+                Some(&modes),
+            );
+        }
+    }
+}
+
+/// Runs AppKit's event loop for `duration` while no window exists, or until
+/// [`interrupt`] ends it.
 ///
 /// `-[NSApplication run]` catches an Objective-C exception raised while an
 /// event is handled and reports it, as it does while a window is open. A
@@ -282,18 +367,32 @@ impl HeadlessStop {
 /// 655509b).
 pub(crate) fn pump(duration: Duration) {
     let Some(mtm) = MainThreadMarker::new() else {
-        std::thread::sleep(duration);
+        crate::BELL.wait(duration);
         return;
     };
+    // Set before looking at `INTERRUPTED`, and `interrupt` sets that before
+    // looking at this, so an interrupt racing the start is seen by one side.
+    PUMPING.store(true, Ordering::SeqCst);
+    if INTERRUPTED.swap(false, Ordering::SeqCst) {
+        PUMPING.store(false, Ordering::SeqCst);
+        return;
+    }
+    STOPPED.set(false);
     let app = NSApplication::sharedApplication(mtm);
     let stop = HeadlessStop::new(mtm);
     // SAFETY: `stopRun:` is defined above and accepts a nil sender.
     unsafe {
-        stop.performSelector_withObject_afterDelay(sel!(stopRun:), None, duration.as_secs_f64());
+        stop.performSelector_withObject_afterDelay(
+            sel!(stopRun:),
+            None,
+            duration.min(LONGEST_PUMP).as_secs_f64(),
+        );
     }
     app.run();
-    // Another `stop:` may end the run early; a leftover request must not stop
-    // the next window's event loop.
+    PUMPING.store(false, Ordering::SeqCst);
+    // Whatever interrupted this pump is handled by the caller's next tick.
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    // A leftover timer must not fire in a later pump.
     // SAFETY: `stop` is the target the request was scheduled on.
     unsafe { NSObject::cancelPreviousPerformRequestsWithTarget(&stop) };
 }

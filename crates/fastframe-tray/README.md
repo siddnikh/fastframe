@@ -62,9 +62,18 @@ tray.attach();
 // now without bringing the app forward:
 tray.create_item();
 
-// While no window exists (runs AppKit's loop on macOS, sleeps elsewhere):
-fastframe_tray::idle(std::time::Duration::from_millis(150));
+// While no window exists (runs AppKit's loop on macOS, sleeps elsewhere),
+// for as long as nothing is due; `interrupt_idle`, from any thread, ends it:
+fastframe_tray::idle(std::time::Duration::MAX);
+// Elsewhere, after queuing something for the app:
+fastframe_tray::interrupt_idle();
 ```
+
+An app on `fastframe-shell` passes the pair to the shell instead, which
+calls `interrupt_idle` on each wake:
+`.interruptible_idle(fastframe_tray::idle, fastframe_tray::interrupt_idle)`.
+`claim_menu_event` interrupts the idle too, so a macOS app menu chosen while
+no window exists is handled at once.
 
 Labels, greying, visibility, the icon and the tooltip change while the app
 runs, on every platform, without making the item again.
@@ -115,13 +124,18 @@ out and put back after the shown entries before it.
   winit's application delegate exists. A click on the Dock icon is
   `Event::Show`, even for a minimized
   window (AppKit calls that visible). While headless, `idle` runs
-  `-[NSApplication run]` in slices, which catches Objective-C exceptions
-  raised while handling an event; a hand-written event loop let them unwind
-  into Rust and abort the process (ZapFast #199).
+  `-[NSApplication run]` until its time is up (a day at most) or
+  `interrupt_idle` asks the main thread to stop it; `run` catches
+  Objective-C exceptions raised while handling an event, where a
+  hand-written event loop let them unwind into Rust and abort the process
+  (ZapFast #199). A stop request that arrives once the idle is over does
+  nothing, so it never ends a window's event loop.
 - On Windows, while headless, `idle` answers the main thread's window
   messages as it waits, so Windows does not call the app hung (winit keeps a
-  window on that thread between windows).
-- Anywhere else, `spawn` returns `None` and `idle` sleeps.
+  window on that thread between windows), and `interrupt_idle` sets an
+  event it waits on alongside them.
+- Anywhere else, `spawn` returns `None` and `idle` sleeps until its time is
+  up or `interrupt_idle` is called.
 
 ## The Dock alone (macOS)
 
@@ -135,8 +149,8 @@ dock.attach(); // when a window has been made
 for event in dock.events() {
     if event == fastframe_tray::Event::Show { /* open or raise the window */ }
 }
-// While no window exists:
-fastframe_tray::idle(std::time::Duration::from_millis(150));
+// While no window exists, until something is due or `interrupt_idle` ends it:
+fastframe_tray::idle(std::time::Duration::MAX);
 ```
 
 A Dock click is `Event::Show`, as with a tray. `attach` installs the reopen

@@ -3,10 +3,13 @@
 // The Win32 message loop is FFI.
 #![allow(unsafe_code)]
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PM_REMOVE, PeekMessageW, PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, TranslateMessage,
@@ -134,24 +137,62 @@ fn serve(
     }
 }
 
-/// Waits `duration`, answering this thread's window messages meanwhile.
-/// winit keeps a visible event-target window on the main thread between
-/// windows, and Windows calls a thread that leaves it unanswered for five
-/// seconds hung.
+/// [`interrupt`] was called since an [`idle`] last ended on it.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// An auto-reset event that [`interrupt`] sets to end [`idle`]'s wait.
+struct Interrupt(HANDLE);
+
+// SAFETY: an event handle may be set and waited on from any thread.
+unsafe impl Send for Interrupt {}
+// SAFETY: as above; the handle is only passed to the OS.
+unsafe impl Sync for Interrupt {}
+
+fn interrupt_event() -> &'static Interrupt {
+    static EVENT: OnceLock<Interrupt> = OnceLock::new();
+    // SAFETY: no security attributes or name; auto-reset, not signalled. A
+    // null handle (out of resources) leaves `idle` to its messages and its
+    // timeout, so an interrupt is then seen with the next message.
+    EVENT.get_or_init(|| {
+        Interrupt(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
+    })
+}
+
+/// Ends the running [`idle`] early, or the next one, from any thread.
+pub(crate) fn interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    let event = interrupt_event();
+    if !event.0.is_null() {
+        // SAFETY: the handle came from CreateEventW and is never closed.
+        unsafe { SetEvent(event.0) };
+    }
+}
+
+/// Waits `duration`, or until [`interrupt`], answering this thread's window
+/// messages meanwhile. winit keeps a visible event-target window on the main
+/// thread between windows, and Windows calls a thread that leaves it
+/// unanswered for five seconds hung.
 pub(crate) fn idle(duration: Duration) {
-    let deadline = std::time::Instant::now() + duration;
+    let event = interrupt_event();
+    let handles = [event.0];
+    let count = u32::from(!event.0.is_null());
+    // Counts down from the start: `duration` may be `Duration::MAX`.
+    let started = Instant::now();
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = duration.saturating_sub(started.elapsed());
         if left.is_zero() {
             return;
         }
-        // Rounded up, so a sub-millisecond rest waits rather than spins.
-        let millis = u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1);
-        // SAFETY: no handles; the call returns on a message or the timeout.
+        // Rounded up, so a sub-millisecond rest waits rather than spins;
+        // INFINITE (`u32::MAX`) is never asked for.
+        let millis = u32::try_from(left.as_micros().div_ceil(1000))
+            .unwrap_or(u32::MAX)
+            .min(u32::MAX - 1);
+        // SAFETY: `handles` outlives the call and holds `count` valid handles.
         unsafe {
             MsgWaitForMultipleObjectsEx(
-                0,
-                std::ptr::null(),
+                count,
+                handles.as_ptr(),
                 millis,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
@@ -173,6 +214,9 @@ pub(crate) fn idle(duration: Duration) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+        }
+        if INTERRUPTED.swap(false, Ordering::SeqCst) {
+            return;
         }
     }
 }
