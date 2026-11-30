@@ -36,6 +36,7 @@
 //!         match event {
 //!             Event::Toggle => { /* show or hide the window */ }
 //!             Event::Show => { /* show the window */ }
+//!             Event::Panel(_) => { /* open the app's own panel under the item */ }
 //!             Event::Menu("quit") => { /* quit */ }
 //!             Event::Menu(_) => {}
 //!         }
@@ -78,7 +79,10 @@
 //!   for an app with no window yet, [`Tray::create_item`]), and
 //!   [`idle`] runs AppKit's loop while no window exists, until
 //!   [`interrupt_idle`] or its time ends it. A Dock click asks to
-//!   [`Event::Show`]. Either click on the menu-bar item opens its menu.
+//!   [`Event::Show`]. Either click on the menu-bar item opens its menu,
+//!   unless [`Tray::open_panel_on_click`] asks a left click for
+//!   [`Event::Panel`] instead, to open the app's own panel under the item;
+//!   the menu then opens on a right click or a Control-click.
 //!
 //! The menu handler of tray-icon (muda) is process-wide, and muda keeps the
 //! first one installed, ignoring the rest. An app that builds its own muda
@@ -188,6 +192,52 @@ pub enum Event {
     Show,
     /// A menu entry was chosen.
     Menu(&'static str),
+    /// A left click on the macOS menu-bar item, once
+    /// [`Tray::open_panel_on_click`] asked for it: open the app's own panel
+    /// under the item. Never sent elsewhere.
+    Panel(Anchor),
+}
+
+/// Where the macOS menu-bar item is, for a panel opened under it.
+///
+/// In points from the top-left corner of the primary screen, which is how
+/// winit (and egui's `ViewportBuilder::with_position`) places windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Anchor {
+    /// The item itself.
+    pub item: Bounds,
+    /// The part of the item's screen that windows may use: without the menu
+    /// bar and the Dock. A borderless window is not kept on screen by
+    /// AppKit, so the panel keeps itself inside this.
+    pub screen: Bounds,
+}
+
+/// A rectangle in whole points. See [`Anchor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Bounds {
+    /// The left edge.
+    pub x: i32,
+    /// The top edge.
+    pub y: i32,
+    /// How wide it is.
+    pub width: i32,
+    /// How tall it is.
+    pub height: i32,
+}
+
+impl Bounds {
+    /// The bounds of a rectangle given in points, rounded to the nearest
+    /// whole points.
+    #[must_use]
+    pub fn from_points(x: f64, y: f64, width: f64, height: f64) -> Self {
+        let round = |value: f64| value.round() as i32;
+        Self {
+            x: round(x),
+            y: round(y),
+            width: round(width),
+            height: round(height),
+        }
+    }
 }
 
 /// Which rendition of the icon the item shows, so a person can match it to
@@ -496,6 +546,18 @@ impl Tray {
             target_os = "macos"
         )))]
         let _ = text;
+    }
+
+    /// On macOS, makes a left click on the menu-bar item send
+    /// [`Event::Panel`], with where the item is, instead of opening the menu,
+    /// which then opens on a right click or a Control-click. `false` (the
+    /// default) brings the menu back on either click. Elsewhere it does
+    /// nothing: Linux and Windows keep their left click.
+    pub fn open_panel_on_click(&mut self, on: bool) {
+        #[cfg(target_os = "macos")]
+        self.host.open_panel_on_click(on);
+        #[cfg(not(target_os = "macos"))]
+        let _ = on;
     }
 
     /// Whether a panel shows the item now, so closing the window can keep
@@ -988,6 +1050,19 @@ mod tests {
         assert_eq!(events.try_recv(), Ok(Event::Menu("show")));
         *ROUTER.lock().unwrap() = None;
         assert!(!claim_menu_event(&menu_id("show")));
+    }
+
+    #[test]
+    fn bounds_round_to_whole_points() {
+        assert_eq!(
+            Bounds::from_points(1203.5, 0.0, 30.25, 24.0),
+            Bounds {
+                x: 1204,
+                y: 0,
+                width: 30,
+                height: 24,
+            }
+        );
     }
 
     /// A macOS menu click must not also toggle the window. On Windows each

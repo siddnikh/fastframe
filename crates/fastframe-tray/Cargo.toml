@@ -32,7 +32,8 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 # The Dock reopen handler and the headless AppKit pump, which other threads
 # interrupt through `performSelectorOnMainThread:` (NSThread, NSArray).
 objc2.workspace = true
-objc2-app-kit.workspace = true
+# The clicked item's window and screen, for `Event::Panel`'s anchor.
+objc2-app-kit = { workspace = true, features = ["NSScreen", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSThread"] }
 
 # The workspace forbids unsafe code. This crate needs it for the Win32

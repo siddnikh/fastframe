@@ -17,14 +17,14 @@ use std::time::Duration;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, MethodImplementation, NSObject, Sel};
 use objc2::{AnyThread, Encode, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSScreen};
 use objc2_foundation::{
     NSArray, NSDefaultRunLoopMode, NSObjectNSDelayedPerforming, NSObjectNSThreadPerformAdditions,
-    NSPoint,
+    NSPoint, NSRect,
 };
 
 use crate::native::Item;
-use crate::{Config, Event, Look, Router};
+use crate::{Anchor, Bounds, Config, Event, Look, Router};
 
 thread_local! {
     /// The status item, which only the main thread may touch.
@@ -119,6 +119,11 @@ impl Host {
         with_item(|item| item.set_tooltip(&text));
     }
 
+    pub(crate) fn open_panel_on_click(&mut self, on: bool) {
+        crate::native::set_panel_on_click(on);
+        with_item(|item| item.set_menu_on_left_click(!on));
+    }
+
     /// Makes the item if it does not exist yet, without activating the app.
     pub(crate) fn create_item(&mut self) {
         if let Some((config, router)) = self.pending.take() {
@@ -152,6 +157,53 @@ pub(crate) fn attach_dock(router: &Router) {
     };
     REOPEN.with(|slot| *slot.borrow_mut() = Some(router.clone()));
     install_reopen_handler(&NSApplication::sharedApplication(mtm));
+}
+
+/// Where the item that was just clicked is, from the event AppKit is
+/// handling: the status item's own window gives its frame and screen in
+/// points. `None` for a Control-click, which AppKit reads as asking for the
+/// menu (tray-icon has opened it), or off the main thread.
+///
+/// `rect` is tray-icon's rectangle in pixels, used only when the event has
+/// no window to read.
+pub(crate) fn anchor(rect: tray_icon::Rect) -> Option<Anchor> {
+    let mtm = MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent();
+    if event.as_ref().is_some_and(|event| {
+        event
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Control)
+    }) {
+        return None;
+    }
+    let window = event.and_then(|event| event.window(mtm));
+    // AppKit counts up from the bottom of the primary screen, winit down
+    // from its top.
+    let primary = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    let flipped = |frame: NSRect| {
+        Bounds::from_points(
+            frame.origin.x,
+            primary - frame.origin.y - frame.size.height,
+            frame.size.width,
+            frame.size.height,
+        )
+    };
+    let item = match &window {
+        Some(window) => flipped(window.frame()),
+        None => {
+            let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
+            let position = rect.position.to_logical::<f64>(scale);
+            let size = rect.size.to_logical::<f64>(scale);
+            Bounds::from_points(position.x, position.y, size.width, size.height)
+        }
+    };
+    let screen = window
+        .and_then(|window| window.screen())
+        .or_else(|| NSScreen::mainScreen(mtm))?;
+    Some(Anchor {
+        item,
+        screen: flipped(screen.visibleFrame()),
+    })
 }
 
 /// Acts on the item, once it exists.

@@ -40,6 +40,7 @@ for event in tray.events() {
     match event {
         Event::Toggle | Event::Menu("show") => { /* show or hide */ }
         Event::Show => { /* show */ }
+        Event::Panel(anchor) => { /* macOS, when asked for: open a panel under anchor.item */ }
         Event::Menu("play-pause") => { /* ... */ }
         Event::Menu("quit") => { /* quit */ }
         Event::Menu(_) => {}
@@ -55,6 +56,10 @@ tray.set_icon(if online { util::tray_rgba } else { util::tray_dimmed_rgba }, Non
 tray.set_tooltip("Spotifast\nPlaying: Song, by Band"); // Linux: title, then detail
 // A white or black rendition, so the item matches the panel:
 tray.set_icon_colour(IconColour::White);
+
+// macOS: a left click sends Event::Panel instead of opening the menu, which
+// then opens on a right click or a Control-click:
+tray.open_panel_on_click(true);
 
 // When a window is made (the macOS item is created by the first call):
 tray.attach();

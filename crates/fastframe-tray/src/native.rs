@@ -1,6 +1,7 @@
 //! The tray-icon item shared by Windows and macOS.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuEventHandler, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -60,6 +61,13 @@ impl Item {
         if let Err(error) = result {
             log::warn!("the tray icon could not be changed: {error}");
         }
+    }
+
+    /// Opens the menu on a left click too, or leaves that click to the
+    /// app's panel.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_menu_on_left_click(&self, on: bool) {
+        self.icon.set_show_menu_on_left_click(on);
     }
 
     /// Changes the tooltip.
@@ -175,7 +183,7 @@ pub(crate) fn build(
     let icon = builder
         .with_tooltip(&config.title)
         .with_menu(Box::new(entries.menu.clone()))
-        .with_menu_on_left_click(left_click.is_none())
+        .with_menu_on_left_click(left_click.is_none() && !panel_on_click())
         .build()?;
 
     router.install();
@@ -184,18 +192,44 @@ pub(crate) fn build(
     let previous = MenuEvent::set_event_handler(None);
     MenuEvent::set_event_handler(Some(menu_handler(previous)));
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click {
+        let TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
+            rect,
             ..
         } = event
-            && let Some(action) = left_click
-        {
+        else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if panel_on_click() {
+            // `None` for a Control-click, which opened the menu.
+            if let Some(anchor) = crate::macos::anchor(rect) {
+                router.send(crate::Event::Panel(anchor));
+            }
+            return;
+        }
+        let _ = rect;
+        if let Some(action) = left_click {
             router.send(action);
         }
     }));
 
     Ok(Item { icon, entries })
+}
+
+/// Whether a left click goes to the app's panel (`Tray::open_panel_on_click`)
+/// rather than the menu. Process-wide, as the item is: the event handler
+/// reads it at each click.
+static PANEL_ON_CLICK: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_panel_on_click(on: bool) {
+    PANEL_ON_CLICK.store(on, Ordering::SeqCst);
+}
+
+fn panel_on_click() -> bool {
+    PANEL_ON_CLICK.load(Ordering::SeqCst)
 }
 
 /// muda's process-wide handler while the tray is up: the tray's own ids go
